@@ -13,7 +13,9 @@ made after the fit, per subject, and tested across subjects:
 Each contrast is treated like a feature: grand average, spatial-coloured evoked
 plot, cluster permutation test across regions/time, masked brain of the
 significant regions, and a CSV summary. Point this script at the run folder via
-RUN_SUBDIR (relative to Save/ and Plots/).
+RUN_SUBDIR (relative to Save/ and Plots/) and pick the dataset with DATASET: the
+source TRF keeps DA1 and DA2 apart, and DA1 has no Audio phase, so only DA-CF
+can be computed there.
 """
 import os
 import re
@@ -29,11 +31,12 @@ import functions_analysis
 import plot_general
 
 # --------- Run to analyse ---------#
+DATASET = 'DA2'          # 'DA1' | 'DA2' (dataset folder of the source TRF run)
 UNITS = 'standardized'   # 'standardized' | 'original' (kernel units folder of the source TRF run)
 RUN_SUBDIR = ("TRF_Source_processed/Band_(0.1, 40)/parcellation_aparc.a2009s/"
               "{fix_CF, fix_DA, fix_Audio, sac_CF, sac_DA, sac_Audio, "
               "Steering_std_der, Gas_std_der, Brake_std_der, left_but, right_but}"
-              f"_-0.2_0.5_trflearn_median_oriNone/mag_z/{UNITS}/")
+              f"_-0.2_0.5_trflearn_median_oriNone/mag_z/{DATASET}/{UNITS}/")
 parc = 'aparc.a2009s'
 spacing = 'ico4'
 BASES = ('fix', 'sac')
@@ -56,7 +59,7 @@ subjects_dir = os.path.join(paths.mri_path, 'freesurfer')
 
 # --------- Load per-subject evokeds ---------#
 feature_evokeds = load.var(os.path.join(save_path, 'GA_all_subjects.pkl'))
-# Subject IDs per feature (DA1 has no Audio phase, so the *_Audio features hold DA2 only)
+# Subject IDs per feature; features without subjects (DA1: *_Audio) are not saved
 feature_subjects = load.var(os.path.join(save_path, 'GA_subjects.pkl'))
 by_subject = {feature: dict(zip(feature_subjects[feature], evokeds)) for feature, evokeds in feature_evokeds.items()}
 print(f'>>> features: {list(feature_evokeds)}; subjects per feature: '
@@ -70,9 +73,10 @@ def contrast_evokeds(base):
     common and <phase>-common need all three phases; pairwise differences need both phases.
     """
     out = {}
-    subjects = sorted(set().union(*[by_subject[f'{base}_{p}'] for p in PHASES]))
+    phase_subjects = {p: by_subject.get(f'{base}_{p}', {}) for p in PHASES}
+    subjects = sorted(set().union(*phase_subjects.values()))
     for s in subjects:
-        ev = {p: by_subject[f'{base}_{p}'][s] for p in PHASES if s in by_subject[f'{base}_{p}']}
+        ev = {p: phase_subjects[p][s] for p in PHASES if s in phase_subjects[p]}
         # Restrict to regions present in all of this subject's phases
         chs = [ch for ch in next(iter(ev.values())).ch_names if all(ch in e.ch_names for e in ev.values())]
         ev = {p: e.copy().pick(chs) for p, e in ev.items()}
@@ -106,8 +110,8 @@ def positions_for(ch_names):
 sig_rows = []
 clusters = {}
 for base in BASES:
-    if not all(f'{base}_{p}' in feature_evokeds for p in PHASES):
-        print(f'>>> {base}: missing phase features, skipping')
+    if sum(f'{base}_{p}' in feature_evokeds for p in PHASES) < 2:
+        print(f'>>> {base}: fewer than two phase features, skipping')
         continue
     contrasts = contrast_evokeds(base)
     tmin, tmax = next(iter(contrasts.values()))[0].times[[0, -1]]

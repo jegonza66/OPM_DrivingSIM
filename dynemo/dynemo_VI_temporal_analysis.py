@@ -19,6 +19,7 @@ import mne
 import paths
 import setup
 import load
+import functions_analysis
 from general_utility_functions import cprint, yprint, rprint
 import dynemo__mixing_coefficients_utils as mc
 
@@ -43,6 +44,8 @@ import dynemo__mixing_coefficients_utils as mc
 #     match to V.
 # Everything else (events, windows, baseline, smoothing, stats, plots) is
 # identical to the original module.
+# Group results are kept per dataset (DA1/, DA2/ subfolders): different tasks,
+# button boxes and recording lengths.
 # ============================================================
 
 ################ SETUP ################
@@ -124,15 +127,12 @@ for epoch_id in events_to_run:
     plot_start, plot_end = job["plot_window"]
     limit = job.get("limit")
 
-    out_path = os.path.join(TEMPORAL_ANALYSIS, epoch_id)
-    os.makedirs(out_path, exist_ok=True)
-
     cprint("\n" + "=" * 80)
     cprint(f">>> Evento: {epoch_id}")
     cprint("=" * 80)
 
-    subject_evokeds = []  # per-subject mean window (n_times, n_modes)
-    n_epochs_total = 0    # only for reporting
+    subject_evokeds = {}  # per-subject mean window (n_times, n_modes)
+    subject_n_epochs = {}  # only for reporting
     times = None          # epoch time vector (set from the first valid subject)
 
     for i, subject_code in enumerate(subjects):
@@ -198,88 +198,98 @@ for epoch_id in events_to_run:
         # Manual baseline correction (misc channels are skipped by MNE baseline)
         base_mask = (epochs.times >= baseline_start) & (epochs.times <= baseline_end)
         data = data - data[:, :, base_mask].mean(axis=2, keepdims=True)
-        subject_evokeds.append(data.mean(axis=0).T)   # (n_times, n_modes)
-        n_epochs_total += len(epochs)
+        subject_evokeds[subject_code] = data.mean(axis=0).T   # (n_times, n_modes)
+        subject_n_epochs[subject_code] = len(epochs)
 
     if len(subject_evokeds) == 0:
         yprint(f">>> No se generaron epochs para {epoch_id}")
         continue
 
-    # Two-stage average: mean within subject, then across subjects, so every
-    # subject weighs the same regardless of how many epochs survived. Keeps the
-    # curve, the error band and the stats all derived from the same array.
-    subj_arr = np.stack(subject_evokeds, axis=0)      # (n_subjects, n_times, n_modes)
-    n_subjects = subj_arr.shape[0]
+    for dataset in ("DA1", "DA2"):
+        ds_codes = [s for s in subject_evokeds if functions_analysis.subject_dataset(s) == dataset]
+        if not ds_codes:
+            continue
+        out_path = os.path.join(TEMPORAL_ANALYSIS, dataset, epoch_id)
+        plots_path = os.path.join(TEMPORAL_PLOTS, dataset)
+        os.makedirs(out_path, exist_ok=True)
+        os.makedirs(plots_path, exist_ok=True)
+        n_epochs_total = sum(subject_n_epochs[s] for s in ds_codes)
 
-    # Smooth each subject's curve; the grand mean inherits the smoothing
-    kernel = np.ones(SMOOTH_WINDOW) / SMOOTH_WINDOW if (SMOOTH_WINDOW and SMOOTH_WINDOW > 1) else None
-    if kernel is not None:
-        subj_arr = np.apply_along_axis(
-            lambda m: np.convolve(m, kernel, mode="same"), axis=1, arr=subj_arr)
+        # Two-stage average: mean within subject, then across subjects, so every
+        # subject weighs the same regardless of how many epochs survived. Keeps the
+        # curve, the error band and the stats all derived from the same array.
+        subj_arr = np.stack([subject_evokeds[s] for s in ds_codes], axis=0)  # (n_subjects, n_times, n_modes)
+        n_subjects = subj_arr.shape[0]
 
-    evoked = subj_arr.mean(axis=0)                    # (n_times, n_modes)
+        # Smooth each subject's curve; the grand mean inherits the smoothing
+        kernel = np.ones(SMOOTH_WINDOW) / SMOOTH_WINDOW if (SMOOTH_WINDOW and SMOOTH_WINDOW > 1) else None
+        if kernel is not None:
+            subj_arr = np.apply_along_axis(
+                lambda m: np.convolve(m, kernel, mode="same"), axis=1, arr=subj_arr)
 
-    ################ STATISTICS (per-mode temporal cluster permutation) ################
-    # Variability band across subjects (per mode): (n_times, n_modes)
-    band_err = None
-    if error_band and n_subjects >= 2:
-        band_err = subj_arr.std(axis=0, ddof=1)
-        if error_band == 'sem':
-            band_err = band_err / np.sqrt(n_subjects)
+        evoked = subj_arr.mean(axis=0)                    # (n_times, n_modes)
 
-    sig_masks = None
-    clusters = None
-    if run_permutations and n_subjects >= 2:
-        sig_masks = {}
-        clusters = []
+        ################ STATISTICS (per-mode temporal cluster permutation) ################
+        # Variability band across subjects (per mode): (n_times, n_modes)
+        band_err = None
+        if error_band and n_subjects >= 2:
+            band_err = subj_arr.std(axis=0, ddof=1)
+            if error_band == 'sem':
+                band_err = band_err / np.sqrt(n_subjects)
+
+        sig_masks = None
+        clusters = None
+        if run_permutations and n_subjects >= 2:
+            sig_masks = {}
+            clusters = []
+            for m in range(n_modes):
+                sig_masks[m], found = mc.temporal_cluster_test(
+                    data=subj_arr[:, :, m], t_thresh=t_thresh,
+                    n_permutations=n_permutations, pval_threshold=pval_threshold,
+                    return_clusters=True)
+                clusters.append(found)
+            cprint(f">>> {dataset}: permutaciones temporales hechas con N={n_subjects} sujetos")
+        elif run_permutations:
+            yprint(f">>> {dataset}: muy pocos sujetos con eventos para estadística.")
+
+        # Save evoked table
+        cols = {"time_from_event": times}
         for m in range(n_modes):
-            sig_masks[m], found = mc.temporal_cluster_test(
-                data=subj_arr[:, :, m], t_thresh=t_thresh,
-                n_permutations=n_permutations, pval_threshold=pval_threshold,
-                return_clusters=True)
-            clusters.append(found)
-        cprint(f">>> Permutaciones temporales hechas con N={n_subjects} sujetos")
-    elif run_permutations:
-        yprint(">>> Muy pocos sujetos con eventos para estadística.")
+            cols[f"mode_{m + 1}_alpha_change"] = evoked[:, m]
+            if sig_masks is not None:
+                cols[f"mode_{m + 1}_significant"] = sig_masks[m]
+        csv_path = os.path.join(out_path, f"{epoch_id}_evoked_alpha.csv")
+        pd.DataFrame(cols).to_csv(csv_path, index=False)
+        cprint(f">>> Tabla evoked guardada: {csv_path}")
 
-    # Save evoked table
-    cols = {"time_from_event": times}
-    for m in range(n_modes):
-        cols[f"mode_{m + 1}_alpha_change"] = evoked[:, m]
-        if sig_masks is not None:
-            cols[f"mode_{m + 1}_significant"] = sig_masks[m]
-    csv_path = os.path.join(out_path, f"{epoch_id}_evoked_alpha.csv")
-    pd.DataFrame(cols).to_csv(csv_path, index=False)
-    cprint(f">>> Tabla evoked guardada: {csv_path}")
+        ################ PLOT ################
+        fig, ax = plt.subplots(figsize=(10, 5))
 
-    ################ PLOT ################
-    fig, ax = plt.subplots(figsize=(10, 5))
+        for m in mode_indices:
+            color = mode_colors[m % len(mode_colors)]
+            # Variability band across subjects
+            if band_err is not None:
+                ax.fill_between(times, evoked[:, m] - band_err[:, m], evoked[:, m] + band_err[:, m],
+                                color=color, alpha=0.15, linewidth=0)
+            ax.plot(times, evoked[:, m], color=color,
+                    label=f"Mode {m + 1}", linewidth=2, alpha=0.95)
 
-    for m in mode_indices:
-        color = mode_colors[m % len(mode_colors)]
-        # Variability band across subjects
-        if band_err is not None:
-            ax.fill_between(times, evoked[:, m] - band_err[:, m], evoked[:, m] + band_err[:, m],
-                            color=color, alpha=0.15, linewidth=0)
-        ax.plot(times, evoked[:, m], color=color,
-                label=f"Mode {m + 1}", linewidth=2, alpha=0.95)
+        ax.axvline(0, color="gray", linewidth=0.9, alpha=0.6, linestyle="--")
+        ax.axvspan(baseline_start, baseline_end, color="gray", alpha=0.15, label="Baseline")
+        ax.set_xlim(plot_start, plot_end)
+        if clusters is not None:
+            mc.draw_significance_bars(ax, times, clusters, mode_colors)
+        ax.set_xlabel(f"Time from {epoch_id} (s)")
+        ax.set_ylabel("Alpha change from baseline")
+        ax.set_title(f"{dataset} {epoch_id}: DyNeMo alpha evoked response "
+                     f"(MNE, N={n_subjects} subjects, {n_epochs_total} epochs)")
+        ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
+        plt.tight_layout()
 
-    ax.axvline(0, color="gray", linewidth=0.9, alpha=0.6, linestyle="--")
-    ax.axvspan(baseline_start, baseline_end, color="gray", alpha=0.15, label="Baseline")
-    ax.set_xlim(plot_start, plot_end)
-    if clusters is not None:
-        mc.draw_significance_bars(ax, times, clusters, mode_colors)
-    ax.set_xlabel(f"Time from {epoch_id} (s)")
-    ax.set_ylabel("Alpha change from baseline")
-    ax.set_title(f"{epoch_id}: DyNeMo alpha evoked response "
-                 f"(MNE, N={n_subjects} subjects, {n_epochs_total} epochs)")
-    ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), frameon=False)
-    plt.tight_layout()
-
-    out_fig = os.path.join(TEMPORAL_PLOTS, f"{epoch_id}_evoked_alpha.png")
-    mc.save_figure(fig, out_fig)
-    plt.close()
-    cprint(f">>> Figura guardada: {out_fig}")
+        out_fig = os.path.join(plots_path, f"{epoch_id}_evoked_alpha.png")
+        mc.save_figure(fig, out_fig)
+        plt.close()
+        cprint(f">>> Figura guardada: {out_fig}")
 
 
 cprint(">>> Análisis temporal DyNeMo (MNE) terminado.")

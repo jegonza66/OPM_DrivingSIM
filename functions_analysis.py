@@ -1774,15 +1774,20 @@ def evoked_to_parcellation_stc(evoked, parc, subject_code, subjects_dir, spacing
                              tstep=1 / evoked.info['sfreq'])
     return stc, src_full
 
-def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
-    """Joint TRFlearn TRF per subject on the full zero-masked timeline, one regularization for the cohort.
+def subject_dataset(subject_id):
+    return 'DA1' if subject_id in exp_info.DA1_subjects else 'DA2'
 
-    Ported from the MEGEYEDYN project so both use the same TRF method.
+
+def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
+    """Joint TRFlearn TRF per subject on the full zero-masked timeline, one regularization per dataset (DA1 / DA2).
+
+    Ported from the MEGEYEDYN project so both use the same TRF method; the only change is that the regularization
+    is shared within each dataset instead of across the whole cohort (their own choices differ by orders of magnitude).
     load_subject(subject_id) -> (target Raw, {feature: 1-D regressor on its timeline}); subjects are loaded one at a
     time. trf_params['regularization'] is a number (fixed, no search) or a TRFGroup strategy ('median', 'mean-curve')
-    that shares one value searched over trf_params['regularization_grid'].
-    Returns ({subject: {feature: kernel Evoked}}, {subject: {feature: n_events}}, shared value, {subject: own choice},
-    {subject: target SD per channel}); kernels are standardized, see kernel_units.
+    that shares one value per dataset searched over trf_params['regularization_grid'].
+    Returns ({subject: {feature: kernel Evoked}}, {subject: {feature: n_events}}, {subject: its dataset's shared value},
+    {subject: own choice}, {subject: target SD per channel}); kernels are standardized, see kernel_units.
     """
     import gc
     from trflearn import TRFData, TRFGroup
@@ -1790,16 +1795,23 @@ def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
     features = trf_params['features']
     regularization = trf_params['regularization']
     fixed = not isinstance(regularization, str)
-    search = (dict(fit_method='fit', regularization=float(regularization)) if fixed else
-              dict(regularization_grid=np.asarray(trf_params['regularization_grid'], dtype=float),
-                   regularization_strategy=regularization, keep_kernels_by_regularization=True, n_subjects=len(subjects)))
-    group = TRFGroup(features, default_window=get_feature_tmin_tmax('default', trf_params),
-                     feature_windows={feature: get_feature_tmin_tmax(feature, trf_params) for feature in features},
-                     # unstandardized impulses (per-event units); kernels in target SDs
-                     feature_preprocess=None, kernel_units='standardized', verbose='warning', **search)
+    dataset_subjects = {}
+    for subject_id in subjects:
+        dataset_subjects.setdefault(subject_dataset(subject_id), []).append(subject_id)
+
+    def make_group(n_subjects):
+        search = (dict(fit_method='fit', regularization=float(regularization)) if fixed else
+                  dict(regularization_grid=np.asarray(trf_params['regularization_grid'], dtype=float),
+                       regularization_strategy=regularization, keep_kernels_by_regularization=True, n_subjects=n_subjects))
+        return TRFGroup(features, default_window=get_feature_tmin_tmax('default', trf_params),
+                        feature_windows={feature: get_feature_tmin_tmax(feature, trf_params) for feature in features},
+                        # unstandardized impulses (per-event units); kernels in target SDs
+                        feature_preprocess=None, kernel_units='standardized', verbose='warning', **search)
+    groups = {dataset: make_group(len(members)) for dataset, members in dataset_subjects.items()}
 
     infos, n_events = {}, {}
     for subject_id in subjects:
+        group = groups[subject_dataset(subject_id)]
         print('\n' + '=' * 80 + f'\n>>> TRF subject: {subject_id}')
         target, regressors = load_subject(subject_id)
         n_events[subject_id] = {name: int(np.count_nonzero(values)) for name, values in regressors.items()}
@@ -1813,17 +1825,20 @@ def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
         gc.collect()
 
     if fixed:
-        shared = float(regularization)
-        own = {subject_id: shared for subject_id in subjects}
+        shared = {subject_id: float(regularization) for subject_id in subjects}
+        own = dict(shared)
     else:
-        shared = float(group.share_regularization())
-        own = dict(group.regularization_search_['chosen'])
-        print(f'>>> Per-subject regularization: {own}')
-    print(f'>>> Shared regularization ({regularization}): {shared}')
+        shared, own = {}, {}
+        for dataset, members in dataset_subjects.items():
+            value = float(groups[dataset].share_regularization())
+            print(f'>>> {dataset} per-subject regularization: {dict(groups[dataset].regularization_search_["chosen"])}')
+            print(f'>>> {dataset} shared regularization ({regularization}): {value}')
+            shared.update({subject_id: value for subject_id in members})
+            own.update(groups[dataset].regularization_search_['chosen'])
 
     kernels, target_scales = {}, {}
     for subject_id in subjects:
-        record = group.results(subject_id)
+        record = groups[subject_dataset(subject_id)].results(subject_id)
         target_scales[subject_id] = np.ravel(record['scales']['target'])
         info = mne.pick_info(infos[subject_id], mne.pick_channels(infos[subject_id].ch_names, record['ch_names'], ordered=True))
         kernels[subject_id] = {
@@ -1861,13 +1876,13 @@ def cached_trf_group(subjects, load_subject, trf_params, save_path, overwrite=Fa
             target_scales[subject_id] = info['target_scale']
         return kernels, n_events, target_scales
 
-    # one shared regularization, so the whole cohort is refitted together
+    # one shared regularization per dataset, so the whole cohort is refitted together
     kernels, n_events, shared, own, target_scales = fit_trf_group(subjects, load_subject, trf_params)
     for subject_id in subjects:
         os.makedirs(os.path.join(save_path, subject_id), exist_ok=True)
         for feature, fname in files[subject_id].items():
             kernels[subject_id][feature].save(fname, overwrite=True)
-        np.savez(info_files[subject_id], regularization=shared, own_regularization=own[subject_id],
+        np.savez(info_files[subject_id], regularization=shared[subject_id], own_regularization=own[subject_id],
                  target_scale=target_scales[subject_id],
                  features=list(n_events[subject_id]), n_events=list(n_events[subject_id].values()))
     return kernels, n_events, target_scales

@@ -15,10 +15,11 @@ statistics are 1-D cluster permutation tests over the TRF time axis.
 Pipeline (per subject):
     alpha (n_time, n_modes) -> continuous 250 Hz mode "raw" (misc channels)
     -> build feature regressors on the same timeline
-    -> joint TRFlearn TRF on standardized modes (functions_analysis.fit_trf_group),
-       one ridge regularization shared by all subjects (as in MEGEYEDYN)
+    -> joint TRFlearn TRF on standardized modes (functions_analysis.cached_trf_group),
+       ridge regularization shared within each dataset (DA1 / DA2)
     -> per-mode TRF EvokedArray, in standardized and original units
-Then grand-average across subjects, plot, and run per-mode permutation stats.
+Then, separately per dataset (DA1/, DA2/ folders), grand-average across
+subjects, plot, and run per-mode permutation stats.
 """
 
 import sys
@@ -52,6 +53,8 @@ exp_info = setup.exp_info()
 save_fig = True
 display_figs = True
 plot_individuals = True
+# Reuse the per-subject kernels in <save_path>/kernels (refit when any is missing or this is False)
+use_saved_kernels = True
 if display_figs:
     plt.ion()
 else:
@@ -80,8 +83,8 @@ error_band = 'sem'
 # Value None = plain feature. (Secondary / phase-tagged variants supported via
 # functions_analysis.expand_features, e.g. 'fix': ['on_mirror'].)
 # Same method as MEGEYEDYN (functions_analysis.fit_trf_group): one joint TRFlearn
-# model per subject, fit on standardized modes, with ONE regularization shared by
-# all subjects (median of each subject's R²-best), so kernels are shrunk alike.
+# model per subject, fit on standardized modes, with the regularization shared
+# within each dataset (median of each DA1 / DA2 subject's R²-best).
 trf_params = {
     'input_features': {
         'fix': None,
@@ -191,7 +194,7 @@ def _plot_mode_trf(evoked, feature, trf_params, colors, title=None,
 
 
 # ============================================================
-# COMPUTE TRF (one joint model per subject, shared regularization)
+# COMPUTE TRF (one joint model per subject, regularization shared per dataset)
 # ============================================================
 alp = mc.load_alpha(use_reweighted=use_reweighted_alpha,
                     infered_parameters_path=infered_parameters_path)
@@ -215,34 +218,37 @@ def load_subject(subject_id):
                       for feature in features}
 
 
-kernels, n_events, shared, own, target_scales = functions_analysis.fit_trf_group(subjects, load_subject, trf_params)
-np.savez(os.path.join(save_path, "selected_regularization.npz"),
-         subjects=np.asarray(subjects),
-         own=np.asarray([own[s] for s in subjects], dtype=float),
-         shared=shared,
-         target_scales=np.stack([target_scales[s] for s in subjects]))
-# impulse regressors are 1 at each surviving (unmasked) event
-feature_events = {feature: sum(n_events[s][feature] for s in subjects)
-                  for feature in features if not mc._is_continuous(feature)}
+kernels, n_events, target_scales = functions_analysis.cached_trf_group(
+    subjects, load_subject, trf_params, os.path.join(save_path, "kernels"), overwrite=not use_saved_kernels)
+# Results are kept per dataset: each has its own shared regularization (DA2's is much larger), so their
+# kernels are shrunk differently and are not averaged together
+datasets = {}
+for subject_id in subjects:
+    datasets.setdefault(functions_analysis.subject_dataset(subject_id), []).append(subject_id)
 
 
 # ============================================================
-# GRAND AVERAGE + STATS + PLOTS (per kernel units)
+# GRAND AVERAGE + STATS + PLOTS (per dataset and kernel units)
 # ============================================================
 n_modes = alp[0].shape[1]
 
-for units in kernel_units_list:
-    units_fig_path = os.path.join(fig_path, units)
-    units_save_path = os.path.join(save_path, units)
+for dataset, ds_subjects, units in [(d, s, u) for d, s in datasets.items() for u in kernel_units_list]:
+    units_fig_path = os.path.join(fig_path, dataset, units)
+    units_save_path = os.path.join(save_path, dataset, units)
     os.makedirs(units_fig_path, exist_ok=True)
     os.makedirs(units_save_path, exist_ok=True)
+    # impulse regressors are 1 at each surviving (unmasked) event
+    feature_events = {feature: sum(n_events[s][feature] for s in ds_subjects)
+                      for feature in features if not mc._is_continuous(feature)}
+    # whole-window baseline, as in source_parcellation_trf
     feature_evokeds = {feature: [functions_analysis.kernel_units(kernels[s][feature], target_scales[s], units)
-                                 for s in subjects]
+                                 .apply_baseline((None, None), verbose=False)
+                                 for s in ds_subjects]
                        for feature in features}
 
     if plot_individuals:
         for feature in features:
-            for subject_id, evoked in zip(subjects, feature_evokeds[feature]):
+            for subject_id, evoked in zip(ds_subjects, feature_evokeds[feature]):
                 title = f"{subject_id} - {feature}"
                 if feature in feature_events:
                     title += f" ({n_events[subject_id][feature]} events)"
@@ -264,7 +270,7 @@ for units in kernel_units_list:
                                                        pval_threshold=pval_threshold)
             sig_masks = dict(enumerate(sig_array))
 
-        title = f"Grand average - {feature} (N={len(subject_data)} subjects"
+        title = f"{dataset} grand average - {feature} (N={len(subject_data)} subjects"
         if feature in feature_events:
             title += f", {feature_events[feature]} events"
         _plot_mode_trf(grand_avg, feature, trf_params, mode_colors,
@@ -286,6 +292,6 @@ for units in kernel_units_list:
                 grand_avg=grand_avg.data,         # (n_modes, n_times)
                 sig_masks=sig_array if sig_array is not None else np.array([]),
             )
-            cprint(f">>> Resultados TRF de '{feature}' ({units}) guardados en {units_save_path}")
+            cprint(f">>> Resultados TRF de '{feature}' ({dataset}, {units}) guardados en {units_save_path}")
 
 cprint(">>> TRF de coeficientes de mezcla terminado.")

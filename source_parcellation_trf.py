@@ -16,7 +16,7 @@ Workflow:
 4. Build/load event input arrays for TRF features
 5. Fit mTRF on source data
 6. Extract TRF coefficients as Evoked objects per feature
-7. Grand average across subjects
+7. Grand average across subjects, separately per dataset (DA1/, DA2/ subfolders)
 """
 
 import os
@@ -90,8 +90,8 @@ trf_params = {
         'left_but': None,
         'right_but': None,
     },
-    # Same method as MEGEYEDYN: one joint TRFlearn model per subject, ONE ridge regularization shared by
-    # all subjects (median of each subject's R²-best). Unstandardized impulses; kernels on standardized parcels.
+    # Same method as MEGEYEDYN: one joint TRFlearn model per subject, with the ridge regularization shared within each
+    # dataset (median of each DA1 / DA2 subject's R²-best). Unstandardized impulses; kernels on standardized parcels.
     'regularization': 'median',
     'regularization_grid': np.logspace(-9, 3, 13),
     # Per-feature duration: use dict with 'default' key and optional per-feature overrides
@@ -103,9 +103,8 @@ trf_params = {
 # Same fit in both; 'original' rescales each subject's kernels by its parcel SDs (LCMV a.u. per event)
 kernel_units_list = ['standardized', 'original']
 # A feature's group average and test only take subjects with at least this many of its events
-# (DA1 has no Audio phase, so its fix_Audio / sac_Audio regressors are empty)
+# (DA1 has no Audio phase, so its fix_Audio / sac_Audio regressors are empty and left out of DA1/)
 min_subject_events = 1
-
 # Per-feature initial time for brain plots: dict with 'default' key and optional per-feature overrides
 # e.g. {'default': None, 'fix': 0.1, 'left_but': 0.3}
 initial_time = {'default': None,
@@ -452,23 +451,33 @@ for sub_idx, subject_id in enumerate(exp_info.subjects_ids):
     subject_meta[subject_id] = (subject_code, src, label_positions)
 
 
-# --------- Group TRF fit (shared regularization) ---------#
+# --------- Group TRF fit (regularization shared per dataset) ---------#
 # Kernels are cached per subject and reused only when every subject is there
 kernels, n_events, target_scales = functions_analysis.cached_trf_group(
     subjects, lambda subject_id: subject_inputs.pop(subject_id), trf_params, save_path_trf + 'kernels/',
     overwrite=not use_saved_data)
 subject_inputs.clear()
-feature_subjects = {feature: [s for s in subjects if n_events[s][feature] >= min_subject_events] for feature in features}
+# Results are kept per dataset: each has its own shared regularization, so their kernels are shrunk
+# differently and are not averaged together
+datasets = {}
+for subject_id in subjects:
+    datasets.setdefault(functions_analysis.subject_dataset(subject_id), []).append(subject_id)
+all_features = features
 plot_margin = trf_params.get('plot_margin', 0)
 base_fig_path, base_save_path_trf = fig_path, save_path_trf
 
-for units in kernel_units_list:
-    fig_path = base_fig_path + f'{units}/'
-    save_path_trf = base_save_path_trf + f'{units}/'
+for dataset, ds_subjects, units in [(d, s, u) for d, s in datasets.items() for u in kernel_units_list]:
+    print(f"\n{'='*60}\n{dataset} - {units}\n{'='*60}")
+    fig_path = base_fig_path + f'{dataset}/{units}/'
+    save_path_trf = base_save_path_trf + f'{dataset}/{units}/'
+    feature_subjects = {feature: [s for s in ds_subjects if n_events[s][feature] >= min_subject_events]
+                        for feature in all_features}
+    features = [feature for feature in all_features if feature_subjects[feature]]
+    feature_subjects = {feature: feature_subjects[feature] for feature in features}
     feature_evokeds = {feature: [] for feature in features}
 
     # Loop 2: per-subject TRF evokeds and individual plots
-    for subject_id in subjects:
+    for subject_id in ds_subjects:
         subject_code, src, label_positions = subject_meta[subject_id]
         for feature in features:
             if subject_id not in feature_subjects[feature]:

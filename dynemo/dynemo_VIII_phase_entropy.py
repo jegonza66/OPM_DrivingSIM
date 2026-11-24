@@ -1,5 +1,7 @@
 """Entropy of the DyNeMo mode profile across experiment phases (CF / DA / Audiobook).
 
+DA2 subjects only (DATASET): DA1 has no Audiobook and a different DA task.
+
 Window-profile metrics adapted from Türker et al. (2023, Sci Rep 13:21260).
 Each WINDOW_SECONDS window is summarised by the time average of the per-sample
 normalised mixing coefficients: a probability distribution over modes whose
@@ -61,7 +63,9 @@ use_reweighted_alpha = True
 WINDOW_SECONDS = 1.0
 PHASES = ["CF", "DA", "Audio"]
 ALIGNED_PHASE = "Audio"        # the one phase with a stimulus shared across subjects
-MIN_SUBJECTS_PER_WINDOW = 5    # for the inter-subject measures (Audio: 7 DA2 subjects; DA1 has no Audio)
+# DA2 only: DA1 has no Audio phase and a different DA task (32 trials, 8 symbols vs 60, 4)
+DATASET = "DA2"
+MIN_SUBJECTS_PER_WINDOW = 5    # for the inter-subject measures (7 DA2 subjects)
 N_SURROGATES = 1000
 RANDOM_STATE = 42
 
@@ -149,7 +153,7 @@ def _subject_phase_data(subject_code, alpha_i):
 
 def _paired_tests(summary, value):
     """Friedman across phases on subjects with all phases + pairwise Wilcoxon (Holm) on
-    every subject with both phases of the pair (DA1 has no Audio, so it joins CF vs DA only).
+    every subject with both phases of the pair (a subject missing a phase joins only the pairs it has).
 
     Returns the subject x phase table (NaN where a phase is missing), the Friedman p,
     {pair: Holm p} and {pair: n subjects} (key 'friedman' for the complete cases).
@@ -360,6 +364,8 @@ def main():
     for i, subject_code in enumerate(subjects):
         if i >= len(alp):
             rprint(f">>> No hay alpha para {subject_code}")
+            continue
+        if functions_analysis.subject_dataset(subject_code) != DATASET:
             continue
         table, whole = _subject_phase_data(subject_code, alp[i])
         for phase, item in whole.items():

@@ -121,7 +121,8 @@ def main():
         return mne.io.RawArray(y, info, verbose=False), {'ev': events}
 
     with tempfile.TemporaryDirectory() as tmp:
-        subs = [str(i) for i in range(4)]
+        # two DA2-style and two DA1 subjects: each dataset gets its own regularization search
+        subs = ['0', '1', *functions_analysis.exp_info.DA1_subjects[:2]]
         kernels, n_events, scales = functions_analysis.cached_trf_group(subs, load_synthetic, params, tmp)
         again, _, _ = functions_analysis.cached_trf_group(subs, None, params, tmp)  # cached: load_subject unused
     kernel = functions_analysis.kernel_units(kernels['0']['ev'], scales['0'], 'original')
