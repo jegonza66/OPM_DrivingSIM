@@ -56,8 +56,6 @@ display_figs = True
 plot_individuals = True
 # Reuse the per-subject kernels in <save_path>/kernels (refit when any is missing or this is False)
 use_saved_kernels = True
-# Exclude invalid samples and complete lag windows overlapping them.
-exclude_bad_trf_windows = True
 if display_figs:
     plt.ion()
 else:
@@ -108,8 +106,9 @@ trf_params = {
     'tmin': {'default': -2, 'fix': -1, 'sac': -1},
     'tmax': {'default': 2, 'fix': 1, 'sac': 1},
     'plot_margin': 0.05,   # seconds cropped from each side when plotting
-    # 'windows': BAD samples also drop the rows whose lag window reads them (TRFlearn >= #161)
-    'bad_annotations': 'windows' if exclude_bad_trf_windows else 'samples',
+    # Invalid samples are annotated BAD; 'windows' also drops the rows whose lag window
+    # reads one (TRFlearn >= #161), so the fit never sees zero-masked gaps.
+    'bad_annotations': 'windows',
 }
 # Same fit in both; 'original' rescales each subject's kernels by its mode SDs
 kernel_units_list = ['standardized', 'original']
@@ -121,9 +120,6 @@ infered_parameters_path = paths.dynemo_run_save_path(N_MODES, N_PCA, N_EMBEDDING
 alpha_tag = 'reweighted' if use_reweighted_alpha else 'raw'
 features_str = '_'.join(trf_params['input_features'].keys())
 run_str = f"alpha_{alpha_tag}/{features_str}/"
-if exclude_bad_trf_windows:
-    run_str = os.path.join(run_str, "exclude_bad_windows")
-# Exclusion results use a separate folder so they cannot reuse the zero-masked fit.
 fig_path = paths.dynemo_run_plots_path(
     N_MODES, N_PCA, N_EMBEDDINGS, SEQUENCE_LENGTH, CH_PICKS, os.path.join("Mixing_TRF", run_str))
 save_path = paths.dynemo_run_save_path(
@@ -228,11 +224,10 @@ def load_subject(subject_id):
             feature=feature, subject=subject, mode_times=mode_times,
             valid_mask=valid_mask, return_valid=True)
         joint_valid &= feature_valid
-    if exclude_bad_trf_windows:
-        # Annotate only the invalid samples; TRFlearn (bad_annotations='windows') also drops
-        # every row whose lag window reads one of them.
-        mode_raw.set_annotations(mc.bad_annotations_from_mask(joint_valid, mode_raw.info['sfreq']))
-        cprint(f">>> {subject_id}: {np.count_nonzero(~joint_valid)}/{len(joint_valid)} invalid samples annotated")
+    # Annotate only the invalid samples; TRFlearn (bad_annotations='windows') also drops
+    # every row whose lag window reads one of them.
+    mode_raw.set_annotations(mc.bad_annotations_from_mask(joint_valid, mode_raw.info['sfreq']))
+    cprint(f">>> {subject_id}: {np.count_nonzero(~joint_valid)}/{len(joint_valid)} invalid samples annotated")
     return mode_raw, regressors
 
 
