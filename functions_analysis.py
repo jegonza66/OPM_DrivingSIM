@@ -1784,7 +1784,8 @@ def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
     Ported from the MEGEYEDYN project so both use the same TRF method; the only change is that the regularization
     is shared within each dataset instead of across the whole cohort (their own choices differ by orders of magnitude).
     load_subject(subject_id) -> (target Raw, {feature: 1-D regressor on its timeline}); subjects are loaded one at a
-    time. trf_params['regularization'] is a number (fixed, no search) or a TRFGroup strategy ('median', 'mean-curve')
+    time. trf_params.get('bad_annotations', 'samples') is forwarded to TRFData: 'samples' drops only BAD-annotated
+    target samples, 'windows' also drops every row whose lag window reads one (for gaps where the features are invalid too). trf_params['regularization'] is a number (fixed, no search) or a TRFGroup strategy ('median', 'mean-curve')
     that shares one value per dataset searched over trf_params['regularization_grid'].
     Returns ({subject: {feature: kernel Evoked}}, {subject: {feature: n_events}}, {subject: its dataset's shared value},
     {subject: own choice}, {subject: target SD per channel}); kernels are standardized, see kernel_units.
@@ -1817,9 +1818,13 @@ def fit_trf_group(subjects, load_subject, trf_params, n_folds=5):
         n_events[subject_id] = {name: int(np.count_nonzero(values)) for name, values in regressors.items()}
         print(f'>>> Events {subject_id}: {n_events[subject_id]}')
         data = TRFData(features={name: np.asarray(values, dtype=float)[:, np.newaxis] for name, values in regressors.items()},
-                       y=target, sample_rate=int(round(target.info['sfreq'])), verbose='warning')
+                       y=target, sample_rate=int(round(target.info['sfreq'])),
+                       bad_annotations=trf_params.get('bad_annotations', 'samples'), verbose='warning')
         data.create_partitions(n_folds=n_folds)
         (group.fit_subject if fixed else group.search_subject)(data, subject_id)
+        if data.relevant_indexes is not None:
+            print(f'>>> TRF rows {subject_id}: {len(data.relevant_indexes)}/{len(target.times)} '
+                  f'({data.n_bad_samples} annotated bad samples)')
         infos[subject_id] = target.info
         del target, regressors, data
         gc.collect()

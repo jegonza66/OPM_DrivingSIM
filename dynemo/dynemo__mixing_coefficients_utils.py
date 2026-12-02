@@ -189,10 +189,17 @@ def _is_continuous(feature):
 def _continuous_feature_array(feature, subject, mode_times, valid_mask):
     """Build a continuous regressor on the alpha (250 Hz) timeline.
 
-    Mirrors the continuous-feature handling in functions_analysis.make_mtrf_input
-    (derivative / z-score / min-max), then interpolates the processed-raw signal
-    onto the 250 Hz timeline. As in MEGEYEDYN, also returns where the signal itself
-    is valid: non-finite source samples (and their derivative neighbours) are invalid.
+    Interpolates the processed-raw signal onto the 250 Hz timeline and applies
+    derivative / z-score / min-max transformations. Motor ``_activation``
+    features estimate position relative to rest: steering is centred on its
+    valid-sample mean and scaled by the 99th percentile of absolute deviation;
+    each inverted pedal uses the median of the two seconds before its instruction
+    as rest and the lower first percentile of its instruction interval and valid
+    analysis samples as full press. These are per-subject estimates, not verified
+    physical calibration; values outside the estimated range are clipped to 0-1.
+
+    Also returns where the signal itself is valid: non-finite source samples
+    (and their derivative neighbours) are invalid.
     """
     raw = load.meg(subject_id=subject.subject_id, meg_params={"data_type": "processed"})
     src_times = raw.times  # 0-based seconds at the processed sfreq
@@ -205,7 +212,7 @@ def _continuous_feature_array(feature, subject, mode_times, valid_mask):
                 f"corré preprocess_audio.py primero.")
         sig = raw.get_data(picks=pick)[0, :]
     else:
-        feature_name = feature.replace("_std", "").replace("_der", "")
+        feature_name = feature.replace("_std", "").replace("_der", "").replace("_activation", "")
         # Channel names differ in case between datasets (DA1 'gas', DA2 'Gas')
         feature_name = next(ch for ch in raw.ch_names if ch.lower() == feature_name.lower())
         sig = raw.get_data(picks=feature_name)[0, :]
@@ -225,7 +232,43 @@ def _continuous_feature_array(feature, subject, mode_times, valid_mask):
     # Scale using only the samples that survive the gap mask and are valid: ridge is
     # scale-dependent, so trimmed / bad segments must not set the scale.
     valid = (np.asarray(valid_mask) > 0.5) & feature_valid
-    if "_std" in feature:
+    if "_activation" in feature:
+        if not np.any(valid):
+            raise ValueError(f"El regresor continuo '{feature}' no tiene muestras válidas "
+                             f"en {subject.subject_id}")
+        if feature_name.lower() == "steering":
+            centre = values[valid].mean()
+            deviation = np.abs(values - centre)
+            scale = np.percentile(deviation[valid], 99)
+            if not np.isfinite(scale) or scale <= 0:
+                raise ValueError(f"El volante no tiene desviación válida en {subject.subject_id}")
+            values = np.clip(deviation / scale, 0, 1)
+            calibration = f"centro={centre:.4g}, desviación p99={scale:.4g}"
+        else:
+            marker = feature_name.lower()
+            next_marker = "brake" if marker == "gas" else "right_steer"
+            descriptions = np.char.strip(np.asarray(raw.annotations.description, dtype=str))
+            starts = raw.annotations.onset[descriptions == marker] - raw.first_time
+            ends = raw.annotations.onset[descriptions == next_marker] - raw.first_time
+            if not len(starts) or not len(ends) or ends[0] <= starts[0]:
+                raise ValueError(f"Faltan instrucciones ordenadas '{marker}' y '{next_marker}' "
+                                 f"en {subject.subject_id}")
+            before = finite & (src_times >= starts[0] - 2) & (src_times < starts[0])
+            during = finite & (src_times >= starts[0]) & (src_times < ends[0])
+            if not np.any(before) or not np.any(during):
+                raise ValueError(f"Faltan muestras finitas para calibrar '{marker}' "
+                                 f"en {subject.subject_id}")
+            rest = np.median(sig[before])
+            pressed = min(np.percentile(sig[during], 1), np.percentile(values[valid], 1))
+            scale = rest - pressed
+            if not np.isfinite(scale) or scale <= 0:
+                raise ValueError(f"No se puede calibrar '{marker}' en {subject.subject_id}: "
+                                 "la señal no disminuye respecto al reposo estimado")
+            values = np.clip((rest - values) / scale, 0, 1)
+            calibration = f"reposo={rest:.4g}, presión p1={pressed:.4g}"
+        cprint(f">>> {subject.subject_id} {feature}: {calibration}, "
+               f"saturación en 1={100 * np.mean(values[valid] >= 1):.2f}%")
+    elif "_std" in feature:
         scale = values[valid].std()
         if scale == 0:
             raise ValueError(f"El regresor continuo '{feature}' no tiene varianza "
@@ -263,15 +306,20 @@ def _event_feature_array(feature, subject, mode_times):
     return arr
 
 
-def make_mode_trf_input(feature, subject, mode_times, valid_mask):
+def make_mode_trf_input(feature, subject, mode_times, valid_mask, return_valid=False):
     """Return a single feature regressor on the alpha timeline, zero-masked where the
-    data (trimmed / bad segments) or the continuous signal itself is invalid."""
+    data (trimmed / bad segments) or the continuous signal itself is invalid.
+
+    With ``return_valid``, also return the combined per-sample validity mask.
+    """
     if _is_continuous(feature):
         arr, feature_valid = _continuous_feature_array(feature, subject, mode_times, valid_mask)
     else:
         arr = _event_feature_array(feature, subject, mode_times)
         feature_valid = np.ones(len(mode_times), dtype=bool)
-    return arr * (feature_valid & (np.asarray(valid_mask) > 0.5))
+    valid = feature_valid & (np.asarray(valid_mask) > 0.5)
+    values = arr * valid
+    return (values, valid) if return_valid else values
 
 
 # ------------------------------------------------------------------

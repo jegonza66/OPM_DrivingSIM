@@ -15,6 +15,7 @@ statistics are 1-D cluster permutation tests over the TRF time axis.
 Pipeline (per subject):
     alpha (n_time, n_modes) -> continuous 250 Hz mode "raw" (misc channels)
     -> build feature regressors on the same timeline
+    -> exclude invalid target samples and rows whose lag window crosses a gap
     -> joint TRFlearn TRF on standardized modes (functions_analysis.cached_trf_group),
        ridge regularization shared within each dataset (DA1 / DA2)
     -> per-mode TRF EvokedArray, in standardized and original units
@@ -55,6 +56,8 @@ display_figs = True
 plot_individuals = True
 # Reuse the per-subject kernels in <save_path>/kernels (refit when any is missing or this is False)
 use_saved_kernels = True
+# Exclude invalid samples and complete lag windows overlapping them.
+exclude_bad_trf_windows = True
 if display_figs:
     plt.ion()
 else:
@@ -92,9 +95,10 @@ trf_params = {
         # 'audio_env_std' dropped: DA1 has no audio, and the shared-regularization fit needs the same features for all
         'left_but': None,
         'right_but': None,
-        'Steering_std_der': None,
-        'Gas_std_der': None,
-        'Brake_std_der': None
+        # Approximate position relative to rest (0-1), not movement velocity.
+        'Steering_activation': None,
+        'Gas_activation': None,
+        'Brake_activation': None
     },
     # unstandardized impulses: per-sample variance ~ event rate (1e-4 for rare events).
     # Grid extended below MEGEYEDYN's 1e-6: several DA1 subjects chose the 1e-6 edge.
@@ -104,18 +108,22 @@ trf_params = {
     'tmin': {'default': -2, 'fix': -1, 'sac': -1},
     'tmax': {'default': 2, 'fix': 1, 'sac': 1},
     'plot_margin': 0.05,   # seconds cropped from each side when plotting
+    # 'windows': BAD samples also drop the rows whose lag window reads them (TRFlearn >= #161)
+    'bad_annotations': 'windows' if exclude_bad_trf_windows else 'samples',
 }
 # Same fit in both; 'original' rescales each subject's kernels by its mode SDs
 kernel_units_list = ['standardized', 'original']
-units_label = {'standardized': 'TRF weight (mode SD per event)',
-               'original': 'TRF weight (mixing coefficient per event)'}
+units_label = {'standardized': 'TRF weight (mode SD per feature unit)',
+               'original': 'TRF weight (mixing coefficient per feature unit)'}
 
 #----- Paths -----#
 infered_parameters_path = paths.dynemo_run_save_path(N_MODES, N_PCA, N_EMBEDDINGS, SEQUENCE_LENGTH, CH_PICKS, "DyNeMo_Infered_Parameters")
 alpha_tag = 'reweighted' if use_reweighted_alpha else 'raw'
 features_str = '_'.join(trf_params['input_features'].keys())
 run_str = f"alpha_{alpha_tag}/{features_str}/"
-# Layout: DyNeMo / modes<..>_pca<..>_emb<..>_seq<..>_<ch_picks> / Mixing_TRF / alpha_<..> / <features>
+if exclude_bad_trf_windows:
+    run_str = os.path.join(run_str, "exclude_bad_windows")
+# Exclusion results use a separate folder so they cannot reuse the zero-masked fit.
 fig_path = paths.dynemo_run_plots_path(
     N_MODES, N_PCA, N_EMBEDDINGS, SEQUENCE_LENGTH, CH_PICKS, os.path.join("Mixing_TRF", run_str))
 save_path = paths.dynemo_run_save_path(
@@ -213,9 +221,19 @@ def load_subject(subject_id):
     mode_raw, valid_mask, mode_times = mc.build_mode_raw(
         subject_code=subject_id, alpha_i=alp[exp_info.subjects_ids.index(subject_id)], ch_picks=CH_PICKS,
         n_pca=N_PCA, n_embeddings=N_EMBEDDINGS, sequence_length=SEQUENCE_LENGTH)
-    return mode_raw, {feature: mc.make_mode_trf_input(feature=feature, subject=subject, mode_times=mode_times,
-                                                      valid_mask=valid_mask)
-                      for feature in features}
+    regressors = {}
+    joint_valid = np.asarray(valid_mask) > 0.5
+    for feature in features:
+        regressors[feature], feature_valid = mc.make_mode_trf_input(
+            feature=feature, subject=subject, mode_times=mode_times,
+            valid_mask=valid_mask, return_valid=True)
+        joint_valid &= feature_valid
+    if exclude_bad_trf_windows:
+        # Annotate only the invalid samples; TRFlearn (bad_annotations='windows') also drops
+        # every row whose lag window reads one of them.
+        mode_raw.set_annotations(mc.bad_annotations_from_mask(joint_valid, mode_raw.info['sfreq']))
+        cprint(f">>> {subject_id}: {np.count_nonzero(~joint_valid)}/{len(joint_valid)} invalid samples annotated")
+    return mode_raw, regressors
 
 
 kernels, n_events, target_scales = functions_analysis.cached_trf_group(

@@ -24,8 +24,109 @@ import dynemo__mixing_coefficients_utils as mc
 import dynemo_VIII_phase_entropy as phase
 
 
+def check_motor_activation():
+    from types import SimpleNamespace
+    import mne
+
+    sfreq = 10
+    n_times = 300
+    times = np.arange(n_times) / sfreq
+    steering = 2 + np.tile([-1.0, 0.0, 1.0, 0.0], n_times // 4)
+    gas = np.full(n_times, 3.0)
+    gas[50:80] = 1.0
+    gas[200:240] = 0.5
+    gas[250] = np.nan
+    gas[-4:] = -100.0
+    brake = np.full(n_times, 3.2)
+    brake[110:140] = 1.2
+    raw = mne.io.RawArray(np.array([steering, gas, brake]),
+                          mne.create_info(['Steering', 'gas', 'Brake'], sfreq, 'misc'),
+                          verbose=False)
+    raw.set_annotations(mne.Annotations([4, 10, 16], [0, 0, 0],
+                                        ['gas', 'brake', 'right_steer']))
+    valid = np.ones(n_times)
+    valid[-4:] = 0
+    subject = SimpleNamespace(subject_id='synthetic')
+    original_load = mc.load.meg
+    mc.load.meg = lambda **kwargs: raw
+    try:
+        wheel = mc.make_mode_trf_input('Steering_activation', subject, times, valid)
+        accelerator = mc.make_mode_trf_input('Gas_activation', subject, times, valid)
+        _, gas_valid = mc.make_mode_trf_input('Gas_activation', subject, times, valid, return_valid=True)
+        brakes = mc.make_mode_trf_input('Brake_activation', subject, times, valid)
+        assert np.allclose(wheel[:4], [1, 0, 1, 0])
+        assert np.allclose(accelerator[[20, 60, 220]], [0, 0.8, 1])
+        assert np.allclose(brakes[[80, 120]], [0, 1])
+        assert not gas_valid[250] and accelerator[250] == 0
+        assert not wheel[-4:].any() and not accelerator[-4:].any()
+        raw.set_annotations(mne.Annotations([4], [0], ['gas']))
+        try:
+            mc.make_mode_trf_input('Gas_activation', subject, times, valid)
+        except ValueError as exc:
+            assert 'instrucciones' in str(exc)
+        else:
+            raise AssertionError('Missing calibration instructions must fail')
+    finally:
+        mc.load.meg = original_load
+
+
+def check_trf_gap_exclusion():
+    """Annotating only the invalid samples with bad_annotations='windows' drops every row whose
+    lag window (union of feature windows) reads them, and the fit ignores the data inside the gap."""
+    import mne
+    import functions_analysis
+    from trflearn import TRFData
+
+    sfreq, n_times = 10, 300
+    valid = np.ones(n_times, dtype=bool)
+    valid[100:110] = False
+    # lags -2..3 samples: row t reads t+2 .. t-3, so rows 98..112 read the gap
+    expected = valid.copy()
+    expected[98:113] = False
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=n_times)
+    y = np.roll(x, 1) + rng.normal(size=n_times) * 0.2
+
+    def make_raw(target):
+        raw = mne.io.RawArray(target[np.newaxis], mne.create_info(['mode_1'], sfreq, 'misc'), verbose=False)
+        raw.set_annotations(mc.bad_annotations_from_mask(valid, sfreq))
+        return raw
+
+    data = TRFData(features={'motor': x[:, np.newaxis]}, y=make_raw(y), sample_rate=sfreq,
+                   bad_annotations='windows', verbose='warning')
+    data.create_partitions(n_folds=5).materialize(-2, 3)
+    assert np.array_equal(data.relevant_indexes, np.flatnonzero(expected))
+    assert data.n_bad_samples == np.count_nonzero(~valid)
+
+    # Per-feature windows: the exclusion follows their union (-0.2 .. 0.3 s here)
+    params = {'features': ['motor', 'other'], 'regularization': 0.1, 'bad_annotations': 'windows',
+              'tmin': {'default': -0.1, 'motor': -0.2}, 'tmax': {'default': 0.1, 'other': 0.3}}
+    other = rng.normal(size=n_times)
+
+    def load_synthetic(corrupt):
+        feature, second, target = x.copy(), other.copy(), y.copy()
+        if corrupt:
+            feature[~valid], second[~valid], target[~valid] = 1000, -500, -1000
+        return make_raw(target), {'motor': feature, 'other': second}
+
+    before = functions_analysis.fit_trf_group(['synthetic'], lambda _: load_synthetic(False), params)
+    after = functions_analysis.fit_trf_group(['synthetic'], lambda _: load_synthetic(True), params)
+    for feature in params['features']:
+        assert np.allclose(before[0]['synthetic'][feature].data, after[0]['synthetic'][feature].data)
+    assert np.allclose(before[4]['synthetic'], after[4]['synthetic'])
+
+    # Default 'samples' keeps the rows next to the gap, so corrupt data inside it changes the fit
+    params['bad_annotations'] = 'samples'
+    before = functions_analysis.fit_trf_group(['synthetic'], lambda _: load_synthetic(False), params)
+    after = functions_analysis.fit_trf_group(['synthetic'], lambda _: load_synthetic(True), params)
+    assert not np.allclose(before[0]['synthetic']['motor'].data, after[0]['synthetic']['motor'].data)
+
+
 def main():
     rng = np.random.default_rng(3)
+    check_motor_activation()
+    check_trf_gap_exclusion()
 
     # temporal_cluster_test: TFCE intervals cover the injected effect, nothing else
     data = rng.normal(size=(10, 40)) * 0.5
